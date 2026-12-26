@@ -1,0 +1,1384 @@
+#!/bin/sh
+"""":
+# These lines are for sh; Python reads them as a string. They find Python 3 wherever this computer
+# keeps it, then run this same file with it.
+for python in python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+  command -v "$python" >/dev/null 2>&1 && exec "$python" "$0" "$@"
+done
+message="The first mate needs Python 3.9 or newer, and this computer has no python3. Install it, then start a new chat."
+case "$1 $2" in
+  "hook start") echo "$message Tell the captain this before anything else."; exit 0 ;;
+  "hook edit"|"hook delegate") echo "$message" >&2; exit 2 ;;
+  "hook "*) exit 0 ;;
+esac
+echo "$message" >&2
+exit 1
+"""
+"""fm: the first mate's memory. One SQLite database, one command, no dependencies.
+
+Agents use this instead of writing SQL. `./fm help` lists the commands. The hooks in
+.claude/settings.json call `./fm hook <name>` so that chat, briefs and reports are saved
+without anyone remembering to do it.
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+
+if sys.version_info < (3, 9):
+    _start = sys.argv[1:3] == ["hook", "start"]
+    (sys.stdout if _start else sys.stderr).write("The first mate needs Python 3.9 or newer; python3 here is %s.\n" % sys.version.split()[0])
+    sys.exit(0 if _start else 2 if sys.argv[1:3] in (["hook", "edit"], ["hook", "delegate"]) else 1)
+
+LEVELS = ("hard", "normal", "simple")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+MODELS = ("opus", "sonnet", "haiku", "fable")  # the names the Agent tool takes
+HEADER_END = "--- The first mate's brief ---"
+LEVEL_ALIASES = {"medium": "normal", "easy": "simple", "difficult": "hard"}
+OPEN = ("waiting", "check", "running", "next")
+STATUSES = OPEN + ("done", "dropped")
+KINDS = ("fact", "rule", "decision", "note", "brief", "report", "status")
+LOOKUP_AGENTS = ("Explore", "Plan", "claude-code-guide", "statusline-setup")
+HELP = """fm: the first mate's memory (SQLite with full-text search at data/first-mate.db)
+
+Read
+  fm brief                          open work, projects and models (shown at every chat start)
+  fm find WORDS [-p KEY] [-k task|project|note|chat] [-n 12]
+                                    search everything by words, best match first
+  fm show REF                       a project (WEB), a task (WEB-12, "web 12", 12) or note (n41)
+  fm chat KEY [--full]              read back a task's conversation: captain, first mate, briefs, reports
+  fm tasks [-p KEY] [-s STATUS] [--all]     list tasks (open ones unless --all or -s)
+  fm projects [--all]               the project index, most recently active first
+  fm unsure [-p KEY]                every guess not yet confirmed by the captain
+  fm models [LEVEL|all MODEL [EFFORT]]      which model and effort each level gets; with arguments, change it on this
+                                    computer (data/models.json). fm models reset goes back to the helper files
+  fm sql "SELECT ..." [--write]     raw SQL when nothing above fits; `fm schema` prints the tables
+
+Write
+  fm task PROJECT "title" [--level hard|normal|simple] [--goal ".."] [--words ".."]
+                                    new task; prints its key. Level decides the helper's model.
+  fm set KEY [--status S] [--level L] [--title ..] [--goal ..] [--needs ..] [--place ..] [--project P]
+  fm wait KEY "what the captain must decide"      mark it waiting on the captain
+  fm done KEY "outcome"   |   fm drop KEY "why"   close a task
+  fm note REF "text" [--kind fact|rule|decision|note|report] [--guess]
+                                    remember something about a project or task (rules reach every helper);
+                                    a report is what a workflow or sub chat sent back: the task moves to check
+  fm start KEY --in workflow|subchat [--brief ".."]
+                                    work the Agent guard cannot see (a sub chat is the desktop app's linked
+                                    session): mark the task running there and print
+                                    the header to put at the top of each helper's prompt
+  fm fix nID "corrected text"       replace a note; the old text stays in history
+  fm confirm nID | fm confirm KEY   the captain confirmed a guess
+  fm project KEY "Name" [--path ..] [--area ..] [--summary ..] [--aliases ..] [--guess] [--status active|archived] [--new]
+                                    add a project, or update one (omit the name); --new refuses a key in use
+  fm discover FOLDER ...            list the git repositories in a folder that are not projects yet (reads only)
+  fm scan                           refresh each project's last commit date (reads only)
+
+Upkeep
+  fm init | fm backup | fm doctor
+
+Statuses: next, running, check (helper reported; verify it), waiting (on the captain), done, dropped.
+Secret-looking text is removed from everything before it is saved."""
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS projects(
+  id INTEGER PRIMARY KEY,
+  key TEXT NOT NULL UNIQUE,              -- short name said in chat: WEB
+  name TEXT NOT NULL,
+  aliases TEXT NOT NULL DEFAULT '',
+  area TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',         -- folder, ~ allowed; empty when it is not a folder
+  summary TEXT NOT NULL DEFAULT '',
+  guess INTEGER NOT NULL DEFAULT 0,      -- 1: the summary is a guess, not confirmed
+  status TEXT NOT NULL DEFAULT 'active', -- active | archived
+  last_active TEXT NOT NULL DEFAULT '',  -- date of the newest commit, from fm scan
+  recent INTEGER NOT NULL DEFAULT 0,     -- commits in the last 30 days, from fm scan
+  created TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks(
+  id INTEGER PRIMARY KEY,                -- the number in the key: WEB-12 is task 12
+  project_id INTEGER NOT NULL REFERENCES projects(id),
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL DEFAULT '',         -- what done looks like
+  words TEXT NOT NULL DEFAULT '',        -- the captain's own words
+  level TEXT NOT NULL DEFAULT 'normal',  -- hard | normal | simple; picks the helper in .claude/agents
+  status TEXT NOT NULL DEFAULT 'next',   -- next | running | check | waiting | done | dropped
+  needs TEXT NOT NULL DEFAULT '',        -- what it waits on the captain for
+  place TEXT NOT NULL DEFAULT '',        -- the copy or branch the work is in
+  outcome TEXT NOT NULL DEFAULT '',
+  created TEXT NOT NULL, updated TEXT NOT NULL, closed TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS notes(        -- everything remembered about a project or task, dated
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id),
+  task_id INTEGER REFERENCES tasks(id),
+  kind TEXT NOT NULL,                    -- fact | rule | decision | note | brief | report | status
+  guess INTEGER NOT NULL DEFAULT 0,      -- 1: not confirmed by the captain or the project's own docs
+  body TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',       -- who or what said it
+  replaced_by INTEGER REFERENCES notes(id),
+  at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS turns(        -- the chat: what the captain said and what the first mate answered
+  id INTEGER PRIMARY KEY,
+  session TEXT NOT NULL DEFAULT '',
+  at TEXT NOT NULL,
+  captain TEXT NOT NULL DEFAULT '',
+  reply TEXT NOT NULL DEFAULT '',
+  reply_at TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS turn_tasks(
+  turn_id INTEGER NOT NULL REFERENCES turns(id),
+  task_id INTEGER NOT NULL REFERENCES tasks(id),
+  PRIMARY KEY(turn_id, task_id));
+CREATE INDEX IF NOT EXISTS notes_task ON notes(task_id);
+CREATE INDEX IF NOT EXISTS notes_project ON notes(project_id);
+CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
+CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(body, src UNINDEXED, ref UNINDEXED, tokenize='porter unicode61');
+"""
+# One search index over four tables, kept current by triggers so raw SQL writes are searchable too.
+INDEXED = {
+    "project": ("projects", "{r}.key||' '||{r}.name||' '||{r}.aliases||' '||{r}.area||' '||{r}.summary||' '||{r}.path"),
+    "task": ("tasks", "{r}.title||' '||{r}.goal||' '||{r}.words||' '||{r}.needs||' '||{r}.outcome"),
+    "note": ("notes", "{r}.body"),
+    "chat": ("turns", "{r}.captain||' '||{r}.reply"),
+}
+for _src, (_table, _body) in INDEXED.items():
+    _ins = "INSERT INTO search(body, src, ref) VALUES (%s, '%s', new.id);" % (_body.format(r="new"), _src)
+    _del = "DELETE FROM search WHERE src='%s' AND ref=old.id;" % _src
+    SCHEMA += "CREATE TRIGGER IF NOT EXISTS %s_ai AFTER INSERT ON %s BEGIN %s END;\n" % (_table, _table, _ins)
+    SCHEMA += "CREATE TRIGGER IF NOT EXISTS %s_au AFTER UPDATE ON %s BEGIN %s %s END;\n" % (_table, _table, _del, _ins)
+    SCHEMA += "CREATE TRIGGER IF NOT EXISTS %s_ad AFTER DELETE ON %s BEGIN %s END;\n" % (_table, _table, _del)
+
+
+class Fail(Exception):
+    """A mistake in how fm was called; printed without a traceback."""
+
+
+# ---------- where things are ----------
+
+def find_home():
+    """The main first-mate folder. A chat opened in a git worktree copy still uses the main folder's
+    database and config, so memory is one place whichever way the chat was opened."""
+    if os.environ.get("FM_HOME"):
+        return os.path.realpath(os.environ["FM_HOME"])
+    here = os.path.dirname(os.path.realpath(__file__))
+    if os.path.isfile(os.path.join(here, ".git")):
+        try:
+            common = subprocess.run(
+                ["git", "-C", here, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                capture_output=True, text=True, timeout=5).stdout.strip()
+            main = os.path.dirname(common)
+            if os.path.basename(common) == ".git" and os.path.isfile(os.path.join(main, "fm")):
+                return os.path.realpath(main)
+        except Exception:
+            pass
+    return here
+
+
+HOME = find_home()
+DATA = os.path.join(HOME, "data")
+DB_PATH = os.path.join(DATA, "first-mate.db")
+FM = os.path.join(HOME, "fm")
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def tilde(path):
+    """A folder as people write it: ~/code/shop."""
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path.startswith(home + os.sep) else path
+
+
+def local(ts, date_only=False):
+    """Stored times are UTC; people read local time."""
+    if not ts:
+        return ""
+    try:
+        t = datetime.datetime.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).astimezone()
+    except ValueError:
+        return ts
+    return t.strftime("%Y-%m-%d" if date_only else "%Y-%m-%d %H:%M")
+
+
+# ---------- secrets never reach the database ----------
+
+GONE = "[secret-removed]"
+_NAMED = (r"password|passwd|pwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|"
+          r"credential|session[_-]?id")
+_SCRUBBERS = [
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S), GONE),
+    (re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|api-key)(\"?\s*:\s*)[^\r\n]+"),
+     lambda m: m.group(1) + m.group(2) + GONE),
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), lambda m: m.group(1) + " " + GONE),
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}"
+                r"|xox[abprs]-[A-Za-z0-9-]{10,}|A[KS]IA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|npm_[A-Za-z0-9]{30,}"
+                r"|hf_[A-Za-z0-9]{30,}|[rsp]k_(?:live|test)_[A-Za-z0-9]{16,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"
+                r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*)"), GONE),
+    (re.compile(r"(://[^/\s:@]+):[^/\s@]+@"), lambda m: m.group(1) + ":" + GONE + "@"),
+]
+_ASSIGNED = re.compile(r"(?i)\b([A-Za-z0-9_.-]*(?:" + _NAMED + r")[A-Za-z0-9_.-]*[\"']?)(\s*[:=]\s*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;\"']+)")
+_LONG = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
+_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _assigned(m):
+    value = m.group(3)
+    if ":" in m.group(2) and re.fullmatch(r"[a-z]+", value):
+        return m.group(0)  # prose such as "password: ask the captain"
+    if value.strip("\"'") == GONE:
+        return m.group(0)
+    return m.group(1) + m.group(2) + GONE
+
+
+def _long(m):
+    run = m.group(0)
+    if _UUID.match(run) or re.fullmatch(r"[0-9a-f]{40}", run):
+        return run  # session ids and git commits are not secrets
+    if re.fullmatch(r"[0-9a-fA-F]{32,}", run):
+        return GONE
+    for part in re.split(r"[-/_]", run):
+        if len(part) >= 20 and re.search(r"[0-9]", part) and re.search(r"[A-Za-z]", part):
+            return GONE
+    return run
+
+
+def scrub(text):
+    """Remove anything shaped like a key, token, password or header value. Catches the common
+    shapes, not every one: the rule in CLAUDE.md never to write secrets still stands."""
+    if not text:
+        return text or ""
+    for pattern, replacement in _SCRUBBERS:
+        text = pattern.sub(replacement, text)
+    text = _ASSIGNED.sub(_assigned, text)
+    return _LONG.sub(_long, text)
+
+
+def clip(text, limit):
+    text = text or ""
+    return text if len(text) <= limit else text[:limit].rstrip() + " … [cut at %d of %d characters]" % (limit, len(text))
+
+
+def one_line(text, limit=110):
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+# ---------- database ----------
+
+def connect(readonly=False):
+    if readonly:
+        con = sqlite3.connect("file:%s?mode=ro" % DB_PATH, uri=True, timeout=10)
+    else:
+        os.makedirs(DATA, exist_ok=True)
+        con = sqlite3.connect(DB_PATH, timeout=10)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA foreign_keys=ON")
+        if con.execute("PRAGMA user_version").fetchone()[0] < 1:
+            con.executescript(SCHEMA + "PRAGMA user_version=1;")
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def db():
+    fresh = not os.path.exists(DB_PATH)
+    con = connect()
+    if fresh:
+        load_seed(con)
+    return con
+
+
+def meta(con, key, value=None):
+    if value is None:
+        row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else ""
+    con.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+    return value
+
+
+def load_seed(con):
+    """A new database starts from seed.json: only this folder itself, as project FM. The captain's own
+    projects come from the setup skill."""
+    path = os.path.join(HOME, "seed.json")
+    if not os.path.exists(path):
+        return
+    with open(path) as f:
+        seed = json.load(f)
+    at = seed.get("at") or now()
+    for p in seed.get("projects", []):
+        pid = con.execute(
+            "INSERT INTO projects(key, name, aliases, area, path, summary, guess, created, updated) VALUES(?,?,?,?,?,?,?,?,?)",
+            (p["key"], p["name"], p.get("aliases", ""), p.get("area", ""), tilde(HOME) if p.get("path") == "." else p.get("path", ""), scrub(p.get("summary", "")),
+             int(p.get("guess", 0)), at, at)).lastrowid
+        for n in p.get("notes", []):
+            con.execute("INSERT INTO notes(project_id, kind, guess, body, source, at) VALUES(?,?,?,?,?,?)",
+                        (pid, n.get("kind", "fact"), int(n.get("guess", 0)), scrub(n["body"]), n.get("source", seed.get("source", "")), at))
+    for t in seed.get("tasks", []):
+        pid = con.execute("SELECT id FROM projects WHERE key=?", (t["project"],)).fetchone()["id"]
+        con.execute("INSERT INTO tasks(project_id, title, goal, words, level, status, needs, created, updated) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (pid, t["title"], t.get("goal", ""), scrub(t.get("words", "")), t.get("level", "normal"), t.get("status", "next"),
+                     t.get("needs", ""), at, at))
+    con.commit()
+
+
+def backup(con, force=False):
+    """One copy a day in data/backups, fourteen kept."""
+    day = datetime.date.today().isoformat()
+    if not force and meta(con, "backup_day") == day:
+        return ""
+    folder = os.path.join(DATA, "backups")
+    os.makedirs(folder, exist_ok=True)
+    target = os.path.join(folder, "first-mate-%s.db" % day)
+    copy = sqlite3.connect(target)
+    con.backup(copy)
+    copy.close()
+    for old in sorted(f for f in os.listdir(folder) if f.startswith("first-mate-"))[:-14]:
+        os.remove(os.path.join(folder, old))
+    meta(con, "backup_day", day)
+    con.commit()
+    return target
+
+
+# ---------- finding projects and tasks from words ----------
+
+def project(con, key):
+    key = (key or "").strip()
+    row = con.execute("SELECT * FROM projects WHERE key=? COLLATE NOCASE OR name=? COLLATE NOCASE", (key, key)).fetchone()
+    if not row:
+        for p in con.execute("SELECT * FROM projects"):
+            if key.lower() in [a.strip().lower() for a in p["aliases"].split(",")]:
+                return p
+        raise Fail("No project '%s'. See: fm projects. Add one: fm project KEY \"Name\" --path .." % key)
+    return row
+
+
+def task_row(con, number):
+    return con.execute(
+        "SELECT t.*, p.key AS pkey, p.name AS pname, p.path AS ppath FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?",
+        (number,)).fetchone()
+
+
+def key_of(t):
+    return "%s-%d" % (t["pkey"], t["id"])
+
+
+def task_refs(con, text):
+    """Task numbers named in free text: WEB-12, web 12, WEB12, task 12, #12. The number is the
+    identity; the letters are a reading aid, so a mistyped or misheard prefix still resolves."""
+    keys = [r["key"] for r in con.execute("SELECT key FROM projects")]
+    if not keys or not text:
+        return []
+    prefix = "|".join(sorted((re.escape(k) for k in keys), key=len, reverse=True))
+    found = []
+    for m in re.finditer(r"(?i)(?<![A-Za-z0-9])(?:(?:%s)[\s-]?|task\s+#?|#)(\d{1,6})(?![A-Za-z0-9])" % prefix, text):
+        number = int(m.group(1))
+        if number not in found and task_row(con, number):
+            found.append(number)
+    return found
+
+
+def task(con, ref):
+    ref = str(ref).strip()
+    numbers = [int(ref)] if ref.isdigit() else task_refs(con, ref)
+    if not numbers and re.fullmatch(r"(?i)[a-z]+[\s-]?\d+", ref):
+        numbers = [int(re.search(r"\d+", ref).group(0))]  # unknown letters, known number
+    row = task_row(con, numbers[0]) if numbers else None
+    if not row:
+        raise Fail("No task '%s'. Try: fm find <words>, or fm tasks --all" % ref)
+    return row
+
+
+def level_of(value):
+    value = (value or "normal").lower()
+    value = LEVEL_ALIASES.get(value, value)
+    if value not in LEVELS:
+        raise Fail("Level is one of: %s" % ", ".join(LEVELS))
+    return value
+
+
+def agent_file(level):
+    return os.path.join(HOME, ".claude", "agents", "helper-%s.md" % level)
+
+
+MODELS_FILE = os.path.join(DATA, "models.json")
+
+
+def own_models():
+    """This computer's changes to the mapping. They stay in data/, out of git, so an update never
+    conflicts with them."""
+    try:
+        with open(MODELS_FILE) as f:
+            own = json.load(f)
+        return {lv: v for lv, v in own.items() if lv in LEVELS and v.get("model") in MODELS and v.get("effort") in EFFORTS}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def models():
+    """Which model and effort each level of work gets: the front matter of .claude/agents/helper-hard.md,
+    helper-normal.md and helper-simple.md, unless data/models.json says otherwise for this computer."""
+    out = {}
+    for lv in LEVELS:
+        try:
+            with open(agent_file(lv)) as f:
+                front = f.read().split("---")[1]
+        except (OSError, IndexError):
+            continue
+
+        def field(name):
+            found = re.search(r"(?m)^%s:[ \t]*(.*?)[ \t]*$" % name, front)
+            return found.group(1).strip("\"'") if found else ""
+        use = re.search(r"meaning (.+?)\. The first mate", field("description"))
+        out[lv] = {"model": field("model"), "effort": field("effort"), "use_for": use.group(1) if use else ""}
+    for lv, own in own_models().items():
+        if lv in out:
+            out[lv].update(own)
+    return out
+
+
+def add_note(con, project_id, task_id, kind, body, source="", guess=0, at=None):
+    return con.execute("INSERT INTO notes(project_id, task_id, kind, guess, body, source, at) VALUES(?,?,?,?,?,?,?)",
+                       (project_id, task_id, kind, int(guess), scrub(body), source, at or now())).lastrowid
+
+
+def set_status(con, t, status, why="", source="first mate"):
+    if status not in STATUSES:
+        raise Fail("Status is one of: %s" % ", ".join(STATUSES))
+    stamp = now()
+    closed = stamp if status in ("done", "dropped") else ""
+    con.execute("UPDATE tasks SET status=?, updated=?, closed=? WHERE id=?", (status, stamp, closed, t["id"]))
+    if status != t["status"] or why:
+        add_note(con, t["project_id"], t["id"], "status", "%s -> %s%s" % (t["status"], status, (": " + why) if why else ""), source)
+
+
+# ---------- reading ----------
+
+def task_line(t):
+    extra = t["needs"] if t["status"] == "waiting" else (t["place"] if t["status"] in ("running", "check") else "")
+    return "%-11s %-7s %-6s %s%s" % (key_of(t), t["status"], t["level"], one_line(t["title"], 90), ("  | " + one_line(extra, 90)) if extra else "")
+
+
+def open_tasks(con, where="", args=()):
+    order = "CASE t.status " + " ".join("WHEN '%s' THEN %d" % (s, i) for i, s in enumerate(STATUSES)) + " END, t.updated DESC"
+    return con.execute("SELECT t.*, p.key AS pkey, p.name AS pname, p.path AS ppath FROM tasks t JOIN projects p ON p.id=t.project_id "
+                       + where + " ORDER BY " + order, args).fetchall()
+
+
+def project_line(p):
+    activity = ("last commit %s, %d in 30 days" % (p["last_active"], p["recent"])) if p["last_active"] else ""
+    flags = "; ".join(x for x in (activity, "archived" if p["status"] == "archived" else "") if x)
+    return "%-10s %s: %s%s%s" % (p["key"], p["name"], one_line(p["summary"], 120), " (guess)" if p["guess"] and "guess" not in p["summary"] else "",
+                                 ("  [" + flags + "]") if flags else "")
+
+
+def cmd_brief(con, args):
+    out = ["First mate memory, reloaded from the database (%s). Command: ./fm" % local(now()),
+           "Main folder: %s. The captain's own standing rules: %s" % (HOME, os.path.join(HOME, "CLAUDE.local.md"))]
+    if not con.execute("SELECT 1 FROM projects WHERE key != 'FM'").fetchone():
+        out.append("\nFIRST START: no projects are saved yet. When the captain says anything, even hello, say who you are in a line "
+                   "and run the setup skill (/setup) in the same answer. If they came with a job, or say not now, save just the project "
+                   "that job is about and get on with it.")
+    rows = open_tasks(con, "WHERE t.status IN ('waiting','check','running','next')")
+    titles = {"waiting": "Waiting on the captain", "check": "Reported by a helper, check before calling done", "running": "Running",
+              "next": "Next"}
+    if not rows:
+        out.append("\nOpen work: nothing is open.")
+    for status in OPEN:
+        group = [t for t in rows if t["status"] == status]
+        if group:
+            out.append("\n%s (%d):" % (titles[status], len(group)))
+            out += ["  " + task_line(t) for t in group[:15]]
+            if len(group) > 15:
+                out.append("  ... %d more: fm tasks -s %s" % (len(group) - 15, status))
+    done = open_tasks(con, "WHERE t.status='done' AND t.closed >= ?",
+                      ((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"),))
+    if done:
+        out.append("\nDone in the last 7 days (%d):" % len(done))
+        out += ["  %-11s %s" % (key_of(t), one_line(t["outcome"] or t["title"], 110)) for t in done[:8]]
+    out.append("\nProjects (key, name, what it is), most recently active first:")
+    rows = con.execute("SELECT * FROM projects WHERE status='active' ORDER BY last_active DESC, recent DESC, name COLLATE NOCASE").fetchall()
+    room = 8500 - len("\n".join(out))  # Claude Code cuts a hook's output off at 10,000 characters
+    for i, p in enumerate(rows):
+        line = "  " + project_line(p)
+        room -= len(line) + 1
+        if room < 0 and i >= 5:
+            out.append("  ... %d more: ./fm projects" % (len(rows) - i))
+            break
+        out.append(line)
+    unsure = con.execute("SELECT (SELECT COUNT(*) FROM notes WHERE guess=1 AND replaced_by IS NULL) + (SELECT COUNT(*) FROM projects WHERE guess=1)").fetchone()[0]
+    if unsure:
+        out.append("\n%d guesses are not confirmed by the captain: fm unsure" % unsure)
+    m = models()
+    out.append("\nHelper models by task level: " + "; ".join(
+        "%s = %s, %s effort" % (lv, m[lv]["model"], m[lv]["effort"]) for lv in LEVELS if lv in m))
+    out.append("Look things up before answering: fm find <words> | fm show <KEY> | fm chat <KEY> | fm help")
+    print("\n".join(out))
+
+
+def match_query(words, loose=False):
+    tokens = re.findall(r"\w+", " ".join(words), re.UNICODE)
+    return (" OR " if loose else " ").join('"%s"' % t for t in tokens)
+
+
+def cmd_find(con, args):
+    wanted = project(con, args.project)["id"] if args.project else None
+    hits, seen = [], set()
+    for loose in (False, True):
+        query = match_query(args.words, loose)
+        if not query:
+            raise Fail("Give some words to search for.")
+        rows = con.execute("SELECT src, ref, snippet(search, 0, '>>', '<<', ' … ', 14) AS snip FROM search WHERE search MATCH ? ORDER BY rank LIMIT 300",
+                           (query,)).fetchall()
+        for r in rows:
+            if (r["src"], r["ref"]) in seen or (args.kind and r["src"] != args.kind):
+                continue
+            line = hit_line(con, r["src"], r["ref"], r["snip"], wanted, loose)
+            if line:
+                seen.add((r["src"], r["ref"]))
+                hits.append(line)
+        if len(hits) >= args.limit:
+            break
+    if not hits:
+        print("Nothing matches. Try fewer or different words.")
+        return
+    print("\n".join(hits[:args.limit]))
+    if len(hits) > args.limit:
+        print("... more matches: raise -n, or narrow with -p KEY or -k task|project|note|chat")
+
+
+def hit_line(con, src, ref, snip, wanted, loose):
+    mark = "~ " if loose else ""
+    snip = one_line(snip, 170)
+    if src == "project":
+        p = con.execute("SELECT * FROM projects WHERE id=?", (ref,)).fetchone()
+        if not p or (wanted and p["id"] != wanted):
+            return ""
+        return "%s%-11s project  %s: %s" % (mark, p["key"], p["name"], snip)
+    if src == "task":
+        t = task_row(con, ref)
+        if not t or (wanted and t["project_id"] != wanted):
+            return ""
+        return "%s%-11s task     %s, %s: %s  | %s" % (mark, key_of(t), t["status"], local(t["updated"], True), one_line(t["title"], 70), snip)
+    if src == "note":
+        n = con.execute("SELECT n.*, p.key AS pkey FROM notes n JOIN projects p ON p.id=n.project_id WHERE n.id=?", (ref,)).fetchone()
+        if not n or n["replaced_by"] or (wanted and n["project_id"] != wanted):
+            return ""
+        where = "%s-%d" % (n["pkey"], n["task_id"]) if n["task_id"] else n["pkey"]
+        return "%s%-11s %-8s n%d, %s%s: %s" % (mark, where, n["kind"], n["id"], local(n["at"], True), " (guess)" if n["guess"] else "", snip)
+    u = con.execute("SELECT * FROM turns WHERE id=?", (ref,)).fetchone()
+    if not u or (not u["reply"] and u["id"] == con.execute("SELECT MAX(id) FROM turns").fetchone()[0]):
+        return ""  # gone, or the very question being answered now
+    linked = [task_row(con, r["task_id"]) for r in con.execute("SELECT task_id FROM turn_tasks WHERE turn_id=?", (ref,))]
+    if wanted and not any(t["project_id"] == wanted for t in linked):
+        return ""
+    where = ",".join(key_of(t) for t in linked[:3]) or "-"
+    return "%s%-11s chat     %s: %s" % (mark, where, local(u["at"]), snip)
+
+
+def note_lines(rows, limit=1200):
+    out = []
+    for n in rows:
+        out.append("  n%-4d %-8s %s%s%s  %s" % (n["id"], n["kind"], local(n["at"], True), " (guess)" if n["guess"] else "",
+                                             (" [%s]" % n["source"]) if n["source"] else "", clip(n["body"], limit).replace("\n", "\n        ")))
+    return out
+
+
+def cmd_show(con, args):
+    ref = " ".join(args.ref).strip()
+    m = re.fullmatch(r"(?i)n(?:ote)?[\s#:-]?(\d+)", ref)
+    if m:
+        n = con.execute("SELECT n.*, p.key AS pkey FROM notes n JOIN projects p ON p.id=n.project_id WHERE n.id=?", (int(m.group(1)),)).fetchone()
+        if not n:
+            raise Fail("No note %s." % ref)
+        print("n%d  %s%s  %s  on %s%s%s\n%s" % (n["id"], n["kind"], " (guess)" if n["guess"] else "", local(n["at"]), n["pkey"],
+                                              ("-%d" % n["task_id"]) if n["task_id"] else "",
+                                              ("  replaced by n%d" % n["replaced_by"]) if n["replaced_by"] else "", n["body"]))
+        return
+    try:
+        p = project(con, ref)
+    except Fail:
+        return show_task(con, task(con, ref), args.full)
+    print("%s  %s%s  [%s]  %s" % (p["key"], p["name"], ("  (also: %s)" % p["aliases"]) if p["aliases"] else "", p["area"], p["status"]))
+    if p["path"]:
+        print("folder: %s%s" % (p["path"], "" if os.path.isdir(os.path.expanduser(p["path"])) else "  (not on this computer)"))
+    print("what: %s%s" % (p["summary"], "  (guess, not confirmed)" if p["guess"] else ""))
+    if p["last_active"]:
+        print("activity: last commit %s, %d commits in the last 30 days (fm scan)" % (p["last_active"], p["recent"]))
+    notes = con.execute("SELECT * FROM notes WHERE project_id=? AND task_id IS NULL AND replaced_by IS NULL ORDER BY kind='rule' DESC, at", (p["id"],)).fetchall()
+    if notes:
+        print("notes:")
+        print("\n".join(note_lines(notes)))
+    rows = open_tasks(con, "WHERE t.project_id=? AND t.status IN ('waiting','check','running','next')", (p["id"],))
+    if rows:
+        print("open tasks:")
+        print("\n".join("  " + task_line(t) for t in rows))
+    closed = open_tasks(con, "WHERE t.project_id=? AND t.status IN ('done','dropped')", (p["id"],))
+    if closed:
+        print("closed tasks (%d), newest first:" % len(closed))
+        print("\n".join("  %-11s %-7s %s  %s" % (key_of(t), t["status"], local(t["closed"], True), one_line(t["outcome"] or t["title"], 100))
+                        for t in closed[:10]))
+
+
+def show_task(con, t, full=False, last=0):
+    limit = 100000 if full else (500 if last else 1500)
+    print("%s  [%s, %s]  %s" % (key_of(t), t["status"], t["level"], t["title"]))
+    print("project: %s %s  %s" % (t["pkey"], t["pname"], t["ppath"]))
+    for label, field in (("goal", "goal"), ("captain's words", "words"), ("waiting on the captain for", "needs"), ("place", "place"), ("outcome", "outcome")):
+        if t[field]:
+            print("%s: %s" % (label, clip(t[field], limit)))
+    print("created %s, updated %s%s" % (local(t["created"]), local(t["updated"]), (", closed " + local(t["closed"])) if t["closed"] else ""))
+    notes = con.execute("SELECT * FROM notes WHERE task_id=? AND replaced_by IS NULL ORDER BY at, id", (t["id"],)).fetchall()
+    if notes:
+        print("history:" if not last or len(notes) <= last else "history (the last %d of %d entries):" % (last, len(notes)))
+        print("\n".join(note_lines(notes[-last:] if last else notes, limit)))
+    turns = con.execute("SELECT COUNT(*) FROM turn_tasks WHERE task_id=?", (t["id"],)).fetchone()[0]
+    print("conversation: %d chat turns linked. Read it back: fm chat %s" % (turns, key_of(t)))
+
+
+def cmd_chat(con, args):
+    t = task(con, " ".join(args.key))
+    limit = 100000 if args.full else 1500
+    items = []
+    for u in con.execute("SELECT u.* FROM turns u JOIN turn_tasks x ON x.turn_id=u.id WHERE x.task_id=?", (t["id"],)):
+        if u["captain"]:
+            items.append((u["at"], u["id"], 0, "CAPTAIN", u["captain"]))
+        if u["reply"]:
+            items.append((u["reply_at"] or u["at"], u["id"], 1, "FIRST MATE", u["reply"]))
+    labels = {"brief": "BRIEF TO HELPER", "report": "HELPER REPORT", "decision": "DECISION", "status": "STATUS"}
+    for n in con.execute("SELECT * FROM notes WHERE task_id=? AND kind IN ('brief','report','decision','status') ORDER BY at, id", (t["id"],)):
+        items.append((n["at"], 10 ** 9 + n["id"], 2, labels[n["kind"]] + ((" (%s)" % n["source"]) if n["source"] else ""), n["body"]))
+    print("%s  %s  [%s]: conversation, oldest first" % (key_of(t), t["title"], t["status"]))
+    if t["words"]:
+        print("captain's words on the task: %s" % clip(t["words"], limit))
+    if not items:
+        print("Nothing was said or recorded on this task yet.")
+    for at, _, _, who, body in sorted(items, key=lambda i: (i[0], i[2], i[1])):
+        print("\n%s  %s:\n%s" % (local(at), who, clip(body, limit)))
+
+
+def cmd_tasks(con, args):
+    where, values = [], []
+    if args.project:
+        where.append("t.project_id=?")
+        values.append(project(con, args.project)["id"])
+    if args.status:
+        where.append("t.status=?")
+        values.append(args.status)
+    elif not args.all:
+        where.append("t.status IN ('waiting','check','running','next')")
+    rows = open_tasks(con, ("WHERE " + " AND ".join(where)) if where else "", values)
+    print("\n".join(task_line(t) for t in rows) if rows else "No tasks match.")
+
+
+def cmd_projects(con, args):
+    rows = con.execute("SELECT * FROM projects %s ORDER BY area COLLATE NOCASE, last_active DESC, name COLLATE NOCASE"
+                       % ("" if args.all else "WHERE status='active'")).fetchall()
+    area = None
+    for p in rows:
+        if p["area"] != area:
+            area = p["area"]
+            print("\n%s" % (area or "No area"))
+        print("  " + project_line(p))
+        if p["path"]:
+            print("             %s" % p["path"])
+
+
+def cmd_unsure(con, args):
+    wanted = project(con, args.project)["id"] if args.project else None
+    lines = []
+    for p in con.execute("SELECT * FROM projects WHERE guess=1 ORDER BY key"):
+        if not wanted or p["id"] == wanted:
+            lines.append("%-10s what it is: %s   (confirm: fm confirm %s; correct: fm project %s --summary \"..\")" % (p["key"], p["summary"], p["key"], p["key"]))
+    for n in con.execute("SELECT n.*, p.key AS pkey FROM notes n JOIN projects p ON p.id=n.project_id WHERE n.guess=1 AND n.replaced_by IS NULL ORDER BY p.key, n.id"):
+        if not wanted or n["project_id"] == wanted:
+            lines.append("%-10s n%d %s: %s" % (n["pkey"], n["id"], n["kind"], one_line(n["body"], 200)))
+    print("\n".join(lines) if lines else "No unconfirmed guesses.")
+
+
+def cmd_models(con, args):
+    if args.level == "reset":
+        if os.path.exists(MODELS_FILE):
+            os.remove(MODELS_FILE)
+    elif args.level:  # fm models hard opus high, fm models all sonnet
+        levels = LEVELS if args.level == "all" else (level_of(args.level),)
+        if args.model not in MODELS:
+            raise Fail("Say the model by its short name: fm models %s %s [%s]. To make a short name mean another model, set Claude Code's "
+                       "ANTHROPIC_DEFAULT_OPUS_MODEL, _SONNET_MODEL or _HAIKU_MODEL environment variable."
+                       % (args.level, "|".join(MODELS), "|".join(EFFORTS)))
+        if args.effort and args.effort not in EFFORTS:
+            raise Fail("Effort is one of: %s" % ", ".join(EFFORTS))
+        now_used, own = models(), own_models()
+        for lv in levels:
+            effort = args.effort or now_used.get(lv, {}).get("effort")
+            own[lv] = {"model": args.model, "effort": effort if effort in EFFORTS else "medium"}
+        os.makedirs(DATA, exist_ok=True)
+        with open(MODELS_FILE, "w") as f:
+            json.dump(own, f, indent=2)
+    m = models()
+    for lv in LEVELS:
+        if lv in m:
+            print("%-7s model %-8s effort %-7s for %s" % (lv, m[lv]["model"], m[lv]["effort"], m[lv]["use_for"]))
+        else:
+            print("%-7s .claude/agents/helper-%s.md is missing: helpers at this level cannot start" % (lv, lv))
+    print("%s Change it: fm models LEVEL|all MODEL [EFFORT]. The next helper started follows it." % (
+        "This computer's own choice (data/models.json); fm models reset goes back." if own_models() else "As shipped in .claude/agents/helper-<level>.md."))
+
+
+def cmd_start(con, args):
+    """Work the Agent guard cannot see (a workflow, a desktop sub chat): mark the task running there and
+    print the brief header its helpers get."""
+    t = task(con, " ".join(args.key))
+    where = "workflow" if args.where == "workflow" else "sub chat"
+    add_note(con, t["project_id"], t["id"], "brief", scrub(args.brief or "(the brief is in the %s)" % where), where)
+    set_status(con, t, "running", source="fm")
+    con.commit()
+    header = helper_header(con, t)
+    if args.where == "workflow":  # no guard sees a workflow's helpers, so the mapping travels with the header
+        line = "fm-models: " + " ".join("%s=%s/%s" % (lv, v["model"], v["effort"]) for lv, v in models().items())
+        header = header.replace("\n", "\n" + line + "\n", 1)
+    print(header, end="")
+
+
+def cmd_sql(con, args):
+    query = " ".join(args.query)
+    if args.write:
+        cur = con.execute(scrub(query))
+        con.commit()
+    else:
+        con.close()
+        con = connect(readonly=True)
+        cur = con.execute(query)
+    rows = cur.fetchall()
+    if cur.description:
+        print("\t".join(d[0] for d in cur.description))
+        for r in rows:
+            print("\t".join("" if v is None else str(v).replace("\n", "\\n").replace("\t", " ") for v in r))
+    else:
+        print("ok, %d rows changed" % cur.rowcount)
+
+
+def cmd_schema(con, args):
+    print(SCHEMA.split("CREATE VIRTUAL TABLE")[0].strip())
+    print("-- search(body, src, ref): full-text index over projects, tasks, notes and turns (src = project|task|note|chat)")
+    print("-- A task's key is its project's key, a dash and tasks.id.")
+
+
+# ---------- writing ----------
+
+def cmd_task(con, args):
+    p = project(con, args.project)
+    words = args.words
+    if not words:  # inside a chat turn: the captain's message that started this is their words
+        u = con.execute("SELECT captain, reply FROM turns ORDER BY id DESC LIMIT 1").fetchone()
+        if u and u["captain"] and not u["reply"]:
+            words = u["captain"]
+    stamp = now()
+    status = args.status or "next"
+    if status not in STATUSES:
+        raise Fail("Status is one of: %s" % ", ".join(STATUSES))
+    number = con.execute("INSERT INTO tasks(project_id, title, goal, words, level, status, needs, created, updated) VALUES(?,?,?,?,?,?,?,?,?)",
+                         (p["id"], scrub(args.title), scrub(args.goal or ""), scrub(words or ""), level_of(args.level), status,
+                          scrub(args.needs or ""), stamp, stamp)).lastrowid
+    con.commit()
+    m = models().get(level_of(args.level), {})
+    print("%s-%d created (%s, %s%s). Start its helper with the Agent tool, description starting \"%s-%d\"." % (
+        p["key"], number, status, level_of(args.level), (": %s, %s effort" % (m["model"], m["effort"])) if m else "", p["key"], number))
+
+
+def cmd_set(con, args):
+    t = task(con, args.key)
+    fields = {}
+    if args.level:
+        fields["level"] = level_of(args.level)
+    for name in ("title", "goal", "needs", "place", "words", "outcome"):
+        if getattr(args, name) is not None:
+            fields[name] = scrub(getattr(args, name))
+    if args.project:
+        fields["project_id"] = project(con, args.project)["id"]
+    if fields:
+        con.execute("UPDATE tasks SET %s, updated=? WHERE id=?" % ", ".join("%s=?" % k for k in fields), list(fields.values()) + [now(), t["id"]])
+    if args.status:
+        set_status(con, t, args.status)
+    con.commit()
+    print(task_line(task_row(con, t["id"])))
+
+
+def close_task(con, args, status):
+    t = task(con, args.key)
+    text = scrub(" ".join(args.text))
+    con.execute("UPDATE tasks SET outcome=?, needs='' WHERE id=?", (text, t["id"]))
+    set_status(con, t, status, text)
+    con.commit()
+    print(task_line(task_row(con, t["id"])))
+
+
+def cmd_wait(con, args):
+    t = task(con, args.key)
+    text = scrub(" ".join(args.text))
+    con.execute("UPDATE tasks SET needs=? WHERE id=?", (text, t["id"]))
+    set_status(con, t, "waiting", text)
+    con.commit()
+    print(task_line(task_row(con, t["id"])))
+
+
+def cmd_note(con, args):
+    kind = args.kind or "note"
+    if kind not in ("fact", "rule", "decision", "note", "report"):
+        raise Fail("Kind is one of: fact, rule, decision, note, report")
+    try:
+        p = project(con, args.ref)
+        t = None
+    except Fail:
+        t = task(con, args.ref)
+        p = {"id": t["project_id"], "key": t["pkey"]}
+    if kind == "report" and not t:
+        raise Fail("A report belongs to a task: fm note KEY \"..\" --kind report")
+    source = args.source or ((where_running(con, t) or "helper") if kind == "report" else "first mate")
+    nid = add_note(con, p["id"], t["id"] if t else None, kind, " ".join(args.text), source, args.guess)
+    if t:
+        con.execute("UPDATE tasks SET updated=? WHERE id=?", (now(), t["id"]))
+        if kind == "report" and t["status"] in ("next", "running"):
+            set_status(con, t, "check", source="fm")
+    con.commit()
+    print("n%d saved on %s (%s%s)" % (nid, key_of(t) if t else p["key"], kind, ", guess" if args.guess else ""))
+
+
+def cmd_fix(con, args):
+    m = re.fullmatch(r"(?i)n?(\d+)", args.note)
+    old = con.execute("SELECT * FROM notes WHERE id=?", (int(m.group(1)),)).fetchone() if m else None
+    if not old:
+        raise Fail("No note '%s'. Notes are named like n41." % args.note)
+    nid = add_note(con, old["project_id"], old["task_id"], args.kind or old["kind"], " ".join(args.text), args.source or "captain", args.guess)
+    con.execute("UPDATE notes SET replaced_by=? WHERE id=?", (nid, old["id"]))
+    con.commit()
+    print("n%d replaces n%d" % (nid, old["id"]))
+
+
+def cmd_confirm(con, args):
+    m = re.fullmatch(r"(?i)n(\d+)", args.ref)
+    if m:
+        done = con.execute("UPDATE notes SET guess=0, source=source||' (confirmed by the captain)' WHERE id=? AND guess=1", (int(m.group(1)),)).rowcount
+    else:
+        done = con.execute("UPDATE projects SET guess=0, updated=? WHERE id=?", (now(), project(con, args.ref)["id"])).rowcount
+    con.commit()
+    print("confirmed" if done else "Nothing to confirm there.")
+
+
+def cmd_project(con, args):
+    exists = con.execute("SELECT * FROM projects WHERE key=? COLLATE NOCASE", (args.key,)).fetchone()
+    if exists and args.new:
+        raise Fail("%s is already %s. Pick another key." % (exists["key"], exists["name"]))
+    stamp = now()
+    if not exists:
+        if not re.fullmatch(r"[A-Za-z]{2,10}", args.key):
+            raise Fail("A project key is 2 to 10 letters, easy to say: WEB, APP, DOCS.")
+        if not args.name:
+            raise Fail("A new project needs a name: fm project %s \"Name\" --path .. --summary .." % args.key.upper())
+        con.execute("INSERT INTO projects(key, name, aliases, area, path, summary, guess, created, updated) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (args.key.upper(), args.name, args.aliases or "", args.area or "", args.path or "", scrub(args.summary or ""),
+                     int(args.guess), stamp, stamp))
+    else:
+        fields = {k: getattr(args, k) for k in ("name", "aliases", "area", "path", "status") if getattr(args, k)}
+        if args.summary:
+            fields["summary"] = scrub(args.summary)
+            fields["guess"] = int(args.guess)
+        if fields:
+            con.execute("UPDATE projects SET %s, updated=? WHERE id=?" % ", ".join("%s=?" % k for k in fields), list(fields.values()) + [stamp, exists["id"]])
+    con.commit()
+    print(project_line(project(con, args.key)))
+
+
+def cmd_scan(con, args):
+    """Reads each project's commit history (never writes) so the index shows what is active."""
+    seen = 0
+    for p in con.execute("SELECT * FROM projects WHERE path != ''").fetchall():
+        folder = os.path.expanduser(p["path"])
+        if not os.path.isdir(os.path.join(folder, ".git")) and not os.path.isfile(os.path.join(folder, ".git")):
+            continue
+        try:
+            last = subprocess.run(["git", "-C", folder, "log", "-1", "--all", "--format=%cs"], capture_output=True, text=True, timeout=10).stdout.strip()
+            recent = subprocess.run(["git", "-C", folder, "rev-list", "--count", "--all", "--since=30 days ago"], capture_output=True, text=True, timeout=10).stdout.strip()
+        except Exception:
+            continue
+        con.execute("UPDATE projects SET last_active=?, recent=? WHERE id=?", (last, int(recent or 0), p["id"]))
+        seen += 1
+    meta(con, "scan_day", datetime.date.today().isoformat())
+    con.commit()
+    if not getattr(args, "quiet", False):
+        print("Read the commit history of %d project folders." % seen)
+
+
+SKIP_FOLDERS = ("node_modules", "vendor", "venv", "Library", "Applications")
+
+
+def repositories(folder, depth=4):
+    """Git repositories in a folder, a few levels down. Links are not followed, so nothing outside the
+    folder is read; a .git file means a worktree copy or a submodule, which is not a project."""
+    if os.path.isdir(os.path.join(folder, ".git")):
+        return [folder]
+    if depth == 0 or os.path.exists(os.path.join(folder, ".git")):
+        return []
+    try:
+        inside = sorted(e.path for e in os.scandir(folder)
+                        if e.is_dir(follow_symlinks=False) and not e.name.startswith(".") and e.name not in SKIP_FOLDERS)
+    except OSError:
+        return []
+    return [found for path in inside for found in repositories(path, depth - 1)]
+
+
+def readme_start(folder):
+    names = sorted((n for n in os.listdir(folder) if n.lower().startswith("readme")), key=lambda n: (not n.lower().endswith(".md"), n))
+    for name in names:
+        path = os.path.join(folder, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        with open(path, errors="replace") as f:
+            lines = [line.strip().lstrip("#").strip() for line in f.read(6000).splitlines()]
+        text = [line for line in lines if line and not re.match(r"[<!`|=-]|\[!", line)]
+        return one_line(scrub(" / ".join(text[:3])), 260)
+    return ""
+
+
+def remote_host(git):
+    url = (git("config", "--local", "--get", "remote.origin.url") or git("config", "--local", "--get-regexp", r"^remote\..*\.url$").partition(" ")[2]).split("\n")[0]
+    found = re.match(r"(?:(?!file:)[a-z+]+://)?(?:[^/@]*@)?([\w.-]*\w)[:/]", url)  # the host only: a url can hold a token
+    return found.group(1) if found else ("another folder" if url else "none")
+
+
+def suggest_key(name, taken):
+    """A short key that is easy to say: a word of the name, else its first letters."""
+    words = [w.upper() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+", name)] or ["REPO"]
+    options = [w for w in words if 2 < len(w) <= 8] + ["".join(w[0] for w in words)[:10], "".join(words)[:10]]
+    options += [words[0][:9] + c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
+    return next((o for o in options if len(o) > 1 and o not in taken), "")
+
+
+def cmd_discover(con, args):
+    """Reads only the folders named, and saves nothing: the captain picks what becomes a project."""
+    known = {os.path.realpath(os.path.expanduser(p["path"])) for p in con.execute("SELECT path FROM projects WHERE path != ''")} | {HOME}
+    taken = {p["key"] for p in con.execute("SELECT key FROM projects")}
+    found = []
+    for folder in args.folders:
+        root = os.path.realpath(os.path.expanduser(folder))
+        if not os.path.isdir(root):
+            raise Fail("No folder %s" % folder)
+        found += [f for f in repositories(root) if f not in found]
+    fresh = []
+    for folder in found:
+        if folder in known:
+            continue
+
+        def git(*command):
+            try:
+                return subprocess.run(["git", "--git-dir", os.path.join(folder, ".git")] + list(command),
+                                      capture_output=True, text=True, errors="replace", timeout=10).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                return ""
+        try:
+            readme = readme_start(folder)
+        except OSError:
+            readme = ""
+        last = git("for-each-ref", "--sort=-committerdate", "--count=1", "--format=%(committerdate:short)", "refs/heads", "refs/remotes")
+        fresh.append((last, folder, remote_host(git), readme))
+    for last, folder, host, readme in sorted(fresh, reverse=True):
+        key = suggest_key(os.path.basename(folder), taken)
+        taken.add(key)
+        print("%-10s %s  %s\n           last commit %s, remote: %s\n           README: %s" % (
+            key, os.path.basename(folder), tilde(folder), last or "none", host, readme or "none"))
+    print("%d new, %d already saved. Nothing is saved by this command. Save one: ./fm project KEY \"Name\" --path \"..\" --summary \"..\" --new"
+          % (len(fresh), sum(f in known and f != HOME for f in found)))
+
+
+def cmd_init(con, args):
+    backup(con)
+    counts = tuple(con.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0] for t in ("projects", "tasks", "notes", "turns"))
+    print("Database ready at %s: %d projects, %d tasks, %d notes, %d chat turns." % ((DB_PATH,) + counts))
+
+
+def cmd_backup(con, args):
+    print("Backup written: %s" % backup(con, force=True))
+
+
+def cmd_doctor(con, args):
+    problems = []
+    try:
+        n = con.execute("SELECT COUNT(*) FROM search").fetchone()[0]
+        total = sum(con.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0] for t, _ in INDEXED.values())
+        if n != total:
+            problems.append("search index has %d rows for %d records; rebuild with: fm doctor --reindex" % (n, total))
+    except sqlite3.Error as e:
+        problems.append("search index: %s" % e)
+    if args.reindex:
+        con.execute("DELETE FROM search")
+        for src, (table, body) in INDEXED.items():
+            con.execute("INSERT INTO search(body, src, ref) SELECT %s, '%s', t.id FROM %s t" % (body.format(r="t"), src, table))
+        con.commit()
+        problems = [p for p in problems if "search index" not in p]
+    m = models()
+    for lv in LEVELS:
+        if lv not in m or not m[lv]["model"]:
+            problems.append(".claude/agents/helper-%s.md is missing or names no model" % lv)
+        elif m[lv]["effort"] not in EFFORTS:
+            problems.append(".claude/agents/helper-%s.md effort '%s' is not one of %s" % (lv, m[lv]["effort"], ", ".join(EFFORTS)))
+    if os.path.exists(MODELS_FILE) and not own_models():
+        problems.append("data/models.json cannot be read, so the helper files' models are used; write it again with: fm models")
+    settings = os.path.join(HOME, ".claude", "settings.json")
+    try:
+        with open(settings) as f:
+            hooks = json.load(f).get("hooks", {})
+        for event in ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "SubagentStop", "Stop"):
+            if event not in hooks:
+                problems.append("%s has no %s hook" % (settings, event))
+    except Exception as e:
+        problems.append("cannot read %s: %s" % (settings, e))
+    if con.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+        problems.append("the database fails its integrity check; newest backup is in data/backups")
+    errors = os.path.join(DATA, "hook-errors.log")
+    if os.path.exists(errors) and os.path.getsize(errors):
+        problems.append("hooks have logged errors: %s" % errors)
+    print("\n".join(["Problems:"] + ["  " + p for p in problems]) if problems else "All good: database, search index, helper files and hooks.")
+    return 1 if problems else 0
+
+
+# ---------- hooks: what Claude Code calls by itself ----------
+
+def hook_start(con, data):
+    """SessionStart (startup, resume, clear, compact): reload open work into the chat."""
+    if data.get("source") in ("startup", "resume"):
+        # A helper does not outlive the chat that started it.
+        for t in open_tasks(con, "WHERE t.status='running'"):
+            if where_running(con, t) == "sub chat":
+                continue  # a sub chat is its own session and outlives this chat
+            set_status(con, t, "check", "the chat that ran its helper ended; the helper has stopped. Check its copy, then restart or close it.", "fm")
+        con.commit()
+    try:
+        backup(con)
+        if meta(con, "scan_day") != datetime.date.today().isoformat():
+            class Quiet:
+                quiet = True
+            cmd_scan(con, Quiet())
+    except Exception as e:
+        log_error("start upkeep", e)
+    cmd_brief(con, None)
+
+
+def hook_prompt(con, data):
+    """UserPromptSubmit: save what the captain said; show the tasks whose keys they named."""
+    text = data.get("prompt") or ""
+    if not text.strip() or data.get("agent_id") or re.match(r"\s*<(task-notification|system-reminder|local-command|command-)", text):
+        return  # not the captain: a helper reporting back, or the app talking
+    turn = con.execute("INSERT INTO turns(session, at, captain) VALUES(?,?,?)", (data.get("session_id", ""), now(), clip(scrub(text), 20000))).lastrowid
+    numbers = task_refs(con, text)
+    for number in numbers:
+        con.execute("INSERT OR IGNORE INTO turn_tasks(turn_id, task_id) VALUES(?,?)", (turn, number))
+    con.commit()
+    for number in numbers[:4]:
+        print("[fm] The captain named a task. From the database:")
+        show_task(con, task_row(con, number), last=5)
+        print()
+
+
+def last_reply(data):
+    if data.get("last_assistant_message"):
+        return data["last_assistant_message"]
+    return read_transcript(data.get("transcript_path", ""))["last"]
+
+
+def read_transcript(path):
+    """First user text, last assistant text and the model of a Claude Code transcript file."""
+    out = {"first": "", "last": "", "model": "", "effort": ""}
+    try:
+        with open(path) as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                message = entry.get("message") or {}
+                content = message.get("content")
+                texts = [content] if isinstance(content, str) else [c.get("text", "") for c in content or [] if isinstance(c, dict) and c.get("type") == "text"]
+                text = "\n".join(t for t in texts if t).strip()
+                if entry.get("type") == "user" and text and not out["first"]:
+                    out["first"] = text
+                if entry.get("type") == "assistant":
+                    if message.get("model") and not message["model"].startswith("<"):
+                        out["model"] = message["model"]
+                        out["effort"] = entry.get("effort") or out["effort"]
+                    if text:
+                        out["last"] = text
+    except OSError:
+        pass
+    return out
+
+
+def hook_reply(con, data):
+    """Stop: save the first mate's answer and tie the turn to every task it touched."""
+    if data.get("agent_id"):
+        return
+    session = data.get("session_id", "")
+    turn = con.execute("SELECT * FROM turns WHERE session=? ORDER BY id DESC LIMIT 1", (session,)).fetchone()
+    reply = clip(scrub(last_reply(data)), 12000)
+    if not turn or (turn["reply"] and turn["reply"] != reply):
+        if not reply:
+            return
+        # The first mate spoke without a new message from the captain, as when a helper reports back.
+        since = turn["at"] if turn else now()
+        stamp = now()
+        turn_id = con.execute("INSERT INTO turns(session, at, reply, reply_at) VALUES(?,?,?,?)", (session, stamp, reply, stamp)).lastrowid
+    else:
+        since, turn_id = turn["at"], turn["id"]
+        con.execute("UPDATE turns SET reply=?, reply_at=? WHERE id=?", (reply, now(), turn_id))
+    touched = [r["id"] for r in con.execute("SELECT id FROM tasks WHERE updated >= ? OR created >= ?", (since, since))]
+    for number in set(touched + task_refs(con, reply)):
+        con.execute("INSERT OR IGNORE INTO turn_tasks(turn_id, task_id) VALUES(?,?)", (turn_id, number))
+    con.commit()
+
+
+def helper_header(con, t):
+    lines = ["fm-task: %s" % key_of(t),
+             "You are a helper on task %s: %s" % (key_of(t), t["title"]),
+             "Project: %s (%s)%s" % (t["pname"], t["pkey"], ("  Folder: " + os.path.expanduser(t["ppath"])) if t["ppath"] else "")]
+    if t["goal"]:
+        lines.append("Done looks like: %s" % t["goal"])
+    if t["words"]:
+        lines.append("The captain's own words: \"%s\"" % clip(t["words"], 3000))
+    notes = con.execute("SELECT * FROM notes WHERE project_id=? AND replaced_by IS NULL AND kind IN ('rule','fact','decision') "
+                        "AND (task_id IS NULL OR task_id=?) ORDER BY kind='rule' DESC, at", (t["project_id"], t["id"])).fetchall()
+    if notes:
+        lines.append("What the first mate knows about this project (rules are binding):")
+        lines += ["- %s%s: %s" % (n["kind"], " (guess)" if n["guess"] else "", one_line(n["body"], 400)) for n in notes[:25]]
+    lines.append(HEADER_END)
+    return "\n".join(lines) + "\n"
+
+
+def hook_delegate(con, data):
+    """PreToolUse on the Agent tool: every helper works on a task, on the model its level names."""
+    if data.get("agent_id"):
+        return 0  # a helper's own helper: not the first mate's delegation
+    tool = data.get("tool_input") or {}
+    text = "%s\n%s" % (tool.get("description", ""), tool.get("prompt", ""))
+    numbers = task_refs(con, tool.get("description", "")) or task_refs(con, text[:600])
+    if not numbers:
+        if tool.get("subagent_type") in LOOKUP_AGENTS:
+            return 0  # a read-only lookup needs no task
+        sys.stderr.write("Every helper works on a task, so the captain can name it later and the right helper is used. "
+                         "Create one first: %s task <PROJECT> \"title\" --level hard|normal|simple --goal \"..\" "
+                         "then start the helper again with the task key (such as WEB-12) at the start of its description." % FM)
+        return 2
+    t = task_row(con, numbers[0])
+    m = models().get(t["level"], {})
+    new = dict(tool, subagent_type="helper-%s" % t["level"])
+    # The model and effort go on the call, so this computer's own choice (data/models.json) wins over the
+    # helper's file, and a change counts at once in a chat that is already open.
+    new.pop("model", None)
+    new.pop("effort", None)
+    if m.get("model") in MODELS:
+        new["model"] = m["model"]
+    if m.get("effort") in EFFORTS:
+        new["effort"] = m["effort"]
+    brief = tool.get("prompt", "")
+    if HEADER_END not in brief:  # a workflow's prompt already carries the header from fm start
+        new["prompt"] = helper_header(con, t) + re.sub(r"\Afm-task:[^\n]*\n?", "", brief)
+    add_note(con, t["project_id"], t["id"], "brief", clip(tool.get("prompt", ""), 12000),
+             "helper-%s: %s, %s effort" % (t["level"], m.get("model") or "its file's model", m.get("effort") or "default"))
+    set_status(con, t, "running", source="fm")
+    con.commit()
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "allow",
+        "permissionDecisionReason": "%s is %s work: helper-%s (%s, %s effort)" % (
+            key_of(t), t["level"], t["level"], m.get("model") or "its file's model", m.get("effort") or "default"),
+        "updatedInput": new}}))
+    return 0
+
+
+def hook_question(con, data):
+    """PostToolUse on the built-in question prompt: what the captain was asked and what they chose is
+    saved as a decision, on the task the question names."""
+    tool = data.get("tool_input") or {}
+    response = data.get("tool_response")
+    answers = tool.get("answers") or {}
+    if isinstance(response, dict) and response.get("answers"):
+        answers = response["answers"]
+    parts = []
+    for q in tool.get("questions") or []:
+        asked = q.get("question", "")
+        chosen = answers.get(asked) if isinstance(answers, dict) else None
+        if isinstance(chosen, list):
+            chosen = "; ".join(str(c) for c in chosen)
+        parts.append("Asked: %s\nOptions: %s\nThe captain chose: %s" % (
+            asked, "; ".join(o.get("label", "") for o in q.get("options") or []), chosen or "(not recorded)"))
+    if not parts:
+        return 0
+    if not answers and response:
+        parts.append("Answer as returned: %s" % (response if isinstance(response, str) else json.dumps(response, ensure_ascii=False)))
+    body = clip("\n\n".join(parts), 6000)
+    numbers = task_refs(con, body)[:3]
+    for number in numbers:
+        t = task_row(con, number)
+        add_note(con, t["project_id"], t["id"], "decision", body, "the captain, by question prompt")
+        con.execute("UPDATE tasks SET updated=? WHERE id=?", (now(), t["id"]))
+    if not numbers:
+        add_note(con, project(con, "FM")["id"], None, "decision", body, "the captain, by question prompt; no task named")
+    con.commit()
+    return 0
+
+
+def where_running(con, t):
+    """helper-<level>, workflow or sub chat: where the task's latest brief went."""
+    row = con.execute("SELECT source FROM notes WHERE task_id=? AND kind='brief' ORDER BY id DESC LIMIT 1", (t["id"],)).fetchone()
+    return (row["source"] if row else "") or ""
+
+
+def hook_report(con, data):
+    """SubagentStop: save the helper's report on its task and move the task to check."""
+    seen = read_transcript(data.get("agent_transcript_path") or "")
+    m = re.search(r"(?m)^[ \t]*fm-task: (\S+)", seen["first"][:4000])  # a workflow puts its own lines above the brief and indents it
+    if not m:
+        return
+    numbers = task_refs(con, m.group(1))
+    if not numbers:
+        return
+    t = task_row(con, numbers[0])
+    report = data.get("last_assistant_message") or seen["last"] or "(the helper ended without a report)"
+    model = data.get("model") or seen["model"] or "unknown model"
+    effort = (data.get("effort") or {}).get("level") if isinstance(data.get("effort"), dict) else seen["effort"]
+    add_note(con, t["project_id"], t["id"], "report", clip(report, 12000),
+             "%s on %s%s" % (data.get("agent_type") or "helper", model, (", %s effort" % effort) if effort else ""))
+    if t["status"] == "running" and where_running(con, t) != "workflow":
+        set_status(con, t, "check", source="fm")  # one helper, one report; a workflow's helpers report one by one
+    else:
+        con.execute("UPDATE tasks SET updated=? WHERE id=?", (now(), t["id"]))
+    con.commit()
+
+
+def hook_edit(data):
+    """PreToolUse on Edit, Write and NotebookEdit: the main chat edits nothing outside its own folder;
+    helpers (their calls carry an agent_id) may. Anything unexpected blocks."""
+    if data.get("agent_id"):
+        return 0
+    tool = data.get("tool_input") or {}
+    target = tool.get("file_path") or tool.get("notebook_path") or ""
+    if not target:
+        sys.stderr.write("Edit guard: no file path given.")
+        return 2
+    roots = [HOME, os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or HOME]
+    if not os.path.isabs(target):
+        target = os.path.join(data.get("cwd") or roots[1], target)
+    real = os.path.realpath(target)
+    for root in roots:
+        root = os.path.realpath(root)
+        if real == root or real.startswith(root + os.sep):
+            return 0
+    sys.stderr.write("The first mate does not edit files outside its own folder. Hand this to a helper (Agent tool) on a task.")
+    return 2
+
+
+def log_error(where, error):
+    try:
+        os.makedirs(DATA, exist_ok=True)
+        with open(os.path.join(DATA, "hook-errors.log"), "a") as f:
+            f.write("%s %s: %r\n" % (now(), where, error))
+    except OSError:
+        pass
+
+
+def run_hook(name):
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        data = None
+    if name == "edit":  # the one guard that must block when anything is wrong
+        if data is None:
+            sys.stderr.write("Edit guard: could not read the call.")
+            return 2
+        try:
+            return hook_edit(data)
+        except Exception as e:
+            sys.stderr.write("Edit guard failed: %r" % e)
+            return 2
+    hooks = {"start": hook_start, "prompt": hook_prompt, "reply": hook_reply, "delegate": hook_delegate, "report": hook_report,
+             "question": hook_question}
+    try:  # memory hooks never break the chat: they log and step aside
+        con = db()
+        return hooks[name](con, data or {}) or 0
+    except Exception as e:
+        log_error(name, e)
+        if name == "start":
+            print("fm could not load the first mate's memory (%r). Run: %s doctor" % (e, FM))
+        return 0
+
+
+# ---------- command line ----------
+
+def main(argv):
+    import argparse
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        print(HELP)
+        return 0
+    if argv[0] == "hook":
+        return run_hook(argv[1] if len(argv) > 1 else "")
+    ap = argparse.ArgumentParser(prog="fm", add_help=False)
+    sub = ap.add_subparsers(dest="cmd")
+
+    def add(name, *flags):
+        p = sub.add_parser(name, add_help=False)
+        for f in flags:
+            p.add_argument(*f[0], **f[1])
+        return p
+
+    def flag(*names, **kw):
+        return (names, kw)
+
+    add("brief")
+    add("find", flag("words", nargs="+"), flag("-p", "--project"), flag("-k", "--kind", choices=list(INDEXED)), flag("-n", "--limit", type=int, default=12))
+    add("show", flag("ref", nargs="+"), flag("--full", action="store_true"))
+    add("chat", flag("key", nargs="+"), flag("--full", action="store_true"))
+    add("tasks", flag("-p", "--project"), flag("-s", "--status", choices=list(STATUSES)), flag("--all", action="store_true"))
+    add("projects", flag("--all", action="store_true"))
+    add("unsure", flag("-p", "--project"))
+    add("models", flag("level", nargs="?"), flag("model", nargs="?"), flag("effort", nargs="?"))
+    add("start", flag("key", nargs="+"), flag("--in", dest="where", choices=["workflow", "subchat"], required=True), flag("--brief"))
+    add("sql", flag("query", nargs="+"), flag("--write", action="store_true"))
+    add("schema")
+    add("task", flag("project"), flag("title"), flag("--level", "-l"), flag("--goal"), flag("--words"), flag("--status"), flag("--needs"))
+    add("set", flag("key"), flag("--status"), flag("--level"), flag("--title"), flag("--goal"), flag("--needs"), flag("--place"),
+        flag("--words"), flag("--outcome"), flag("--project"))
+    for name in ("wait", "done", "drop"):
+        add(name, flag("key"), flag("text", nargs="+"))
+    add("note", flag("ref"), flag("text", nargs="+"), flag("--kind", "-k"), flag("--guess", action="store_true"), flag("--source"))
+    add("fix", flag("note"), flag("text", nargs="+"), flag("--kind", "-k"), flag("--guess", action="store_true"), flag("--source"))
+    add("confirm", flag("ref"))
+    add("project", flag("key"), flag("name", nargs="?"), flag("--path"), flag("--area"), flag("--summary"), flag("--aliases"),
+        flag("--guess", action="store_true"), flag("--status", choices=["active", "archived"]), flag("--new", action="store_true"))
+    add("scan")
+    add("discover", flag("folders", nargs="+"))
+    add("init")
+    add("backup")
+    add("doctor", flag("--reindex", action="store_true"))
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit:
+        sys.stderr.write("\nSee: fm help\n")
+        return 2
+    commands = dict(brief=cmd_brief, find=cmd_find, show=cmd_show, chat=cmd_chat, tasks=cmd_tasks, projects=cmd_projects, unsure=cmd_unsure,
+                    models=cmd_models, start=cmd_start, sql=cmd_sql, schema=cmd_schema, task=cmd_task, set=cmd_set, wait=cmd_wait,
+                    done=lambda c, a: close_task(c, a, "done"), drop=lambda c, a: close_task(c, a, "dropped"), note=cmd_note, fix=cmd_fix,
+                    confirm=cmd_confirm, project=cmd_project, scan=cmd_scan, discover=cmd_discover, init=cmd_init, backup=cmd_backup, doctor=cmd_doctor)
+    try:
+        return commands[args.cmd](db(), args) or 0
+    except Fail as e:
+        sys.stderr.write("fm: %s\n" % e)
+        return 1
+    except sqlite3.Error as e:
+        sys.stderr.write("fm: database error: %s\n" % e)
+        return 1
+
+
+if __name__ == "__main__":
+    if os.path.realpath(__file__) != os.path.realpath(FM) and not os.environ.get("FM_HOME") and os.path.isfile(FM):
+        os.environ["FM_HOME"] = HOME  # a worktree copy hands over to the main folder's fm
+        os.execv(FM, [FM] + sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))

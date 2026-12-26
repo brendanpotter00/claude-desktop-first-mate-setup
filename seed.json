@@ -1,0 +1,6 @@
+{
+  "about": "What a new database starts with: only this folder. Your own projects are added by /setup or fm project, and live in data/, not here.",
+  "projects": [
+    {"key": "FM", "name": "First mate", "path": ".", "summary": "this folder: the first mate's rules, memory and guards; also where decisions that name no task are kept."}
+  ]
+}

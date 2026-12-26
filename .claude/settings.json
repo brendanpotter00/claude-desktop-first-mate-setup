@@ -1,0 +1,45 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(./fm)",
+      "Bash(./fm *)",
+      "Skill(setup)",
+      "Skill(open-work)",
+      "Skill(recall)",
+      "Skill(helper-models)",
+      "Skill(fan-out)"
+    ],
+    "ask": [
+      "Bash(git push *)",
+      "Bash(git * push)",
+      "Bash(git * push *)",
+      "Bash(git merge *)",
+      "Bash(git * merge)",
+      "Bash(git * merge *)",
+      "Bash(gh pr merge *)",
+      "Bash(gh * pr merge)",
+      "Bash(gh * pr merge *)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/fm\" hook start" }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/fm\" hook prompt" }] }
+    ],
+    "PreToolUse": [
+      { "matcher": "Edit|Write|NotebookEdit", "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/fm\" hook edit" }] },
+      { "matcher": "Agent|Task", "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/fm\" hook delegate" }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/fm\" hook question" }] }
+    ],
+    "SubagentStop": [
+      { "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/fm\" hook report" }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR/fm\" hook reply" }] }
+    ]
+  }
+}
